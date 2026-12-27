@@ -8,13 +8,13 @@ http://www.gnu.org/licenses/gpl-3.0.html
 Copyright (c) 2013-2022 by Artem Khomenko _mag12@yahoo.com.
 =============================================================================== */
 
-use std::{cmp::max, fmt, ptr, marker::PhantomData};
+use std::{cmp::max, fmt};
 use rand::prelude::ThreadRng;
 use serde::{Serialize, Deserialize};
 
 use crate::genes::{Digestion, Reproduction, Gene, NutritionMode};
 use crate::reactions::Reactions;
-use crate::dot::PtrElements;
+use crate::dot::ElementsSheets;
 use crate::state::FSM;
 
 
@@ -48,12 +48,12 @@ impl Organism {
    }
 
 
-   pub fn digestion_autotroph(&mut self, ptr: &PtrElements, serial: usize, reactions: &Reactions) {
+   pub fn digestion_autotroph(&mut self, elements: &ElementsSheets, serial: usize, reactions: &Reactions) {
       // Check the availability of resources for digestion
       let r = self.gene_digestion.reaction;
       let r = reactions.get(r);
       let avail = r.left.iter().all(|reagent| {
-            reagent.amount <= unsafe { ptr.get(reagent.index, serial) }
+            reagent.amount <= elements.amount(reagent.index, serial)
          });
       if !avail {
          return
@@ -64,13 +64,13 @@ impl Organism {
       // Subtract source elements
       r.left.iter()
       .for_each(|reagent| {
-         unsafe { ptr.dec_amount(reagent.index, serial, reagent.amount) };
+         elements.get()[reagent.index].dec_amount(serial, reagent.amount);
       });
 
       // Add the resulting elements
       r.right.iter()
       .for_each(|reagent| {
-         unsafe { ptr.inc_amount(reagent.index, serial, reagent.amount) };
+         elements.get()[reagent.index].inc_amount(serial, reagent.amount);
       });
 
       // Increase vitality
@@ -136,9 +136,42 @@ impl fmt::Display for Organism {
 
 // Organisms at one point
 #[derive(Serialize, Deserialize)]
+#[serde(from = "RawAnimalsStack")]
 pub struct AnimalsStack {
    stack: Vec<Option<Organism>>,
+
+   // Counters to skip a point without touching its slots, are not stored in the file
+   #[serde(skip)]
+   occupied: u32, // number of slots with organisms, alive or dead
+   #[serde(skip)]
+   alive: u32, // number of alive organisms
+   #[serde(skip)]
+   top: u32, // all the slots from this one are empty
 }
+
+
+// Stored part of the stack, the counters are restored on load
+#[derive(Deserialize)]
+struct RawAnimalsStack {
+   stack: Vec<Option<Organism>>,
+}
+
+
+impl From<RawAnimalsStack> for AnimalsStack {
+   fn from(raw: RawAnimalsStack) -> Self {
+      let occupied = raw.stack.iter().flatten().count() as u32;
+      let alive = raw.stack.iter().flatten().filter(|o| o.alive()).count() as u32;
+      let top = raw.stack.iter().rposition(Option::is_some).map_or(0, |last| last as u32 + 1);
+
+      Self {
+         stack: raw.stack,
+         occupied,
+         alive,
+         top,
+      }
+   }
+}
+
 
 impl<'s> AnimalsStack {
 
@@ -146,12 +179,87 @@ impl<'s> AnimalsStack {
    pub fn new(max_animal_stack: usize) -> Self {
       Self{
          stack: vec![None; max_animal_stack],
+         occupied: 0,
+         alive: 0,
+         top: 0,
       }
    }
 
+   // Puts the organism into the first free slot, returns false if there is no room
+   #[allow(dead_code)]
+   pub fn put(&mut self, organism: Organism) -> bool {
+      match self.get_slot_index(false) {
+         Some(free_slot) => {
+            self.place(free_slot, organism);
+            true
+         }
+         None => false,
+      }
+   }
+
+
+   // Stores the organism into the free slot and keeps the counters
+   fn place(&mut self, free_slot: usize, organism: Organism) {
+      debug_assert!(self.stack[free_slot].is_none());
+      self.occupied += 1;
+      self.alive += u32::from(organism.alive());
+      self.top = self.top.max(free_slot as u32 + 1);
+      self.stack[free_slot] = Some(organism);
+   }
+
+
+   // Extracts the organism from the slot and keeps the counters
+   fn extract(&mut self, slot: usize) -> Option<Organism> {
+      let organism = self.stack[slot].take();
+      if let Some(organism) = &organism {
+         self.occupied -= 1;
+         self.alive -= u32::from(organism.alive());
+
+         // Lower the border of occupied slots
+         while self.top > 0 && self.stack[self.top as usize - 1].is_none() {
+            self.top -= 1;
+         }
+      }
+      organism
+   }
+
+
+   // True if there is at least one alive organism at the point
+   #[must_use]
+   pub fn has_alive(&self) -> bool {
+      self.alive > 0
+   }
+
+
+   // True if there is nobody at the point, neither alive nor dead
+   #[must_use]
+   pub fn is_empty(&self) -> bool {
+      self.occupied == 0
+   }
+
+
+   // True if there is no room for one more organism
+   #[must_use]
+   pub fn is_full(&self) -> bool {
+      self.occupied as usize == self.stack.len()
+   }
+
+
+   // Organisms at the point, alive and dead, from the bottom of the stack
+   pub fn organisms(&self) -> impl Iterator<Item = &Organism> {
+      self.used().iter().flatten()
+   }
+
+
+   // Slots that can contain organisms, the rest are empty and there is no need to read them
+   fn used(&self) -> &[Option<Organism>] {
+      &self.stack[..self.top as usize]
+   }
+
+
    // Returns iterator over alive organism in stack, if such exists
-   pub fn get_mut_alive(&'s mut self) -> impl Iterator<Item = &'s mut Organism> {
-      self.stack
+   fn get_mut_alive(&'s mut self) -> impl Iterator<Item = &'s mut Organism> {
+      self.stack[..self.top as usize]
       .iter_mut()
       .filter_map(|item| item.as_mut().and_then(|o| o.alive().then_some(o)))
    }
@@ -160,9 +268,17 @@ impl<'s> AnimalsStack {
    // Return index of first empty or occuped item
    #[must_use]
    pub fn get_slot_index(&self, occuped: bool) -> Option<usize> {
-      self.stack
+      // Without looking into the slots when the answer is known from the counter
+      if occuped && self.is_empty() || !occuped && self.is_full() {
+         return None;
+      }
+
+      let slot = self.used()
       .iter()
-      .position(|opt| opt.is_some() == occuped)
+      .position(|opt| opt.is_some() == occuped);
+
+      // If there are no holes, the first free slot is right above the occupied ones
+      if occuped { slot } else { slot.or(Some(self.top as usize)) }
    }
 
 
@@ -183,13 +299,15 @@ impl<'s> AnimalsStack {
          if let Some(mut new_born) = opt_new_born {
             // Place new organism
             new_born.birthday = now;
-            self.stack[free_slot] = Some(new_born);
+            self.place(free_slot, new_born);
          }
       }
    }
 
 
    pub fn end_of_turn(&mut self, now: usize) {
+      let mut alive = 0;
+
       // Each alive organism at the point
       self.get_mut_alive()
       .for_each(|animal| {
@@ -199,24 +317,58 @@ impl<'s> AnimalsStack {
          // In case of death keep the age
          if animal.vitality == 0 {
             animal.birthday = now - animal.birthday + 1;
+         } else {
+            alive += 1;
          }
       });
+
+      self.alive = alive;
    }
 
 
-   pub fn digestion(&mut self, ptr_elements: &PtrElements, ptr_animals: &PtrAnimals, serial: usize, reactions: &Reactions) {
-      self.get_mut_alive()
-      .for_each(|animal| {
-         match animal.gene_digestion.mode {
-            NutritionMode::Autotroph => animal.digestion_autotroph(ptr_elements, serial, reactions),
-            NutritionMode::Heterotroph => {
-               let food = ptr_animals.get_stack(serial).get_dead();
-               if let Some(food) = food {
-                  animal.digestion_heterotroph(&food, reactions);
+   pub fn digestion(&mut self, elements: &ElementsSheets, serial: usize, reactions: &Reactions) {
+      // Each alive organism at the point
+      // The border may go down when the food is eaten
+      let mut index = 0;
+      while index < self.top as usize {
+         let current = index;
+         index += 1;
+
+         let mode = match &self.stack[current] {
+            Some(animal) if animal.alive() => animal.gene_digestion.mode,
+            _ => continue,
+         };
+
+         match mode {
+            NutritionMode::Autotroph => {
+               if let Some(animal) = &mut self.stack[current] {
+                  animal.digestion_autotroph(elements, serial, reactions);
                }
             }
+            NutritionMode::Heterotroph => {
+               // The first non-living organism at the point becomes food, leaving an empty slot
+               let dead = self.used().iter()
+               .position(|opt| opt.as_ref().is_some_and(|o| !o.alive()));
+
+               if let Some(food) = dead.and_then(|dead| self.extract(dead))
+                  && let Some(animal) = &mut self.stack[current] {
+                     animal.digestion_heterotroph(&food, reactions);
+                  }
+            }
          }
-      });
+      }
+   }
+
+
+   // The whole turn of the organisms at the point. All these stages touch only their own point,
+   // so they are done in one pass while the stack is in the processor cache.
+   pub fn live(&mut self, elements: &ElementsSheets, serial: usize, reactions: &Reactions, now: usize) {
+      // Nothing happens without alive organisms
+      if self.has_alive() {
+         self.digestion(elements, serial, reactions);
+         self.reproduction(now);
+         self.end_of_turn(now);
+      }
    }
 }
 
@@ -225,6 +377,14 @@ impl<'s> AnimalsStack {
 // Keeps live and death organisms in the grid
 pub struct AnimalsSheet {
    pub sheet: Vec<AnimalsStack>
+}
+
+
+impl fmt::Debug for AnimalsSheet {
+   fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+      // Without content, it is too large
+      f.debug_struct("AnimalsSheet").field("len", &self.sheet.len()).finish()
+   }
 }
 
 
@@ -260,17 +420,28 @@ impl AnimalsSheet {
 
       // If there is something to transfer and free space at destinaton
       if let Some(source_index) = self.get(origin).get_slot_index(true)
-         && let Some(dest_index) = self.get(dest).get_slot_index(false) {
-
-            // Extract organism from previous place
-            let origin_stack = self.get_mut(origin);
-            let origin_place = &mut origin_stack.stack[source_index];
-            let organism = origin_place.take();
+         && let Some(dest_index) = self.get(dest).get_slot_index(false)
+         // Extract organism from previous place
+         && let Some(organism) = self.get_mut(origin).extract(source_index) {
 
             // And put it to the new place
-            let dest_stack = self.get_mut(dest);
-            dest_stack.stack[dest_index] = organism;
+            self.get_mut(dest).place(dest_index, organism);
          }
+   }
+
+
+   // Hint before transfer: reads the slots that it will most likely need, so the processor
+   // loads them into the cache in advance. Does not change anything.
+   pub fn touch(&self, origin: usize, dest: usize) {
+      let origin = self.get(origin);
+      if !origin.is_empty() {
+         let dest = self.get(dest);
+         if !dest.is_full() {
+            // The first organism is usually at the bottom, the free slot is above the occupied ones
+            std::hint::black_box(origin.stack[0].is_some());
+            std::hint::black_box(dest.stack[dest.occupied as usize].is_some());
+         }
+      }
    }
 
 
@@ -283,96 +454,143 @@ impl AnimalsSheet {
          if let Some(free_slot) = stack.get_slot_index(false) {
             let mut luca = luca.to_owned();
             luca.birthday = now;
-            stack.stack[free_slot] = Some(luca);
+            stack.place(free_slot, luca);
          }
       }
    }
 }
 
 
-#[derive(Debug)]
-// Pointers to fast unsafe access to organisms
-pub struct PtrAnimals {
-   ptr: Vec<usize>,
-   stack_size: usize,
-}
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::dot::{ElementsSheet, ElementsSheets};
+   use crate::geom::Size;
+   use crate::reactions::Reaction;
 
+   fn organism(vitality: usize, level: usize, mode: NutritionMode) -> Organism {
+      Organism::new(vitality, 0, Digestion::new(0, 1, mode), Reproduction::new(level), FSM { index: 0, lines: vec![] })
+   }
 
-impl PtrAnimals {
-   #[must_use]
-   pub fn new(animals: &AnimalsSheet) -> Self {
-      // Store raw pointers to elements
-      let ptr = animals.sheet.iter()
-      .map(|stack| ptr::addr_of!(stack.stack[0]) as usize)
-      .collect();
+   fn reactions() -> Reactions {
+      std::iter::once(Reaction { vitality: 5, left: vec![], right: vec![] }).collect()
+   }
 
-      Self {
-         ptr,
-         stack_size: animals.sheet[0].stack.len(),
+   impl AnimalsStack {
+      // The counters must always match the content of the slots
+      pub(crate) fn assert_counters(&self) {
+         let occupied = self.stack.iter().flatten().count();
+         let alive = self.stack.iter().flatten().filter(|o| o.alive()).count();
+         let top = self.stack.iter().rposition(Option::is_some).map_or(0, |last| last + 1);
+         assert_eq!(self.occupied as usize, occupied, "occupied");
+         assert_eq!(self.alive as usize, alive, "alive");
+         assert_eq!(self.top as usize, top, "top");
       }
    }
 
-   #[must_use]
-   pub fn get_stack(&self, serial: usize) -> PtrAnimalsStack<'_> {
-      PtrAnimalsStack {
-         start: self.ptr[serial],
-         curr: 0,
-         len: self.stack_size,
-         phantom: PhantomData,
-      }
+   #[test]
+   fn counters_follow_put_and_transfer() {
+      let mut sheet = AnimalsSheet::new(2, 3);
+      assert!(sheet.get(0).is_empty());
+
+      assert!(sheet.get_mut(0).put(organism(10, 100, NutritionMode::Autotroph)));
+      assert!(sheet.get_mut(0).put(organism(0, 100, NutritionMode::Autotroph)));
+      assert!(sheet.get_mut(0).put(organism(10, 100, NutritionMode::Autotroph)));
+      assert!(!sheet.get_mut(0).put(organism(10, 100, NutritionMode::Autotroph)), "no room");
+      assert!(sheet.get(0).is_full());
+      sheet.get(0).assert_counters();
+
+      // The first organism leaves a hole at the bottom, which is the first free slot
+      sheet.transfer(0, 1);
+      sheet.get(0).assert_counters();
+      sheet.get(1).assert_counters();
+      assert_eq!(sheet.get(0).get_slot_index(false), Some(0));
+      assert_eq!(sheet.get(0).get_slot_index(true), Some(1));
+      assert_eq!(sheet.get(1).get_slot_index(false), Some(1));
+
+      // Then the dead one and the last alive
+      sheet.transfer(0, 1);
+      sheet.transfer(0, 1);
+      sheet.transfer(0, 1); // nothing to transfer
+      sheet.get(0).assert_counters();
+      sheet.get(1).assert_counters();
+      assert!(sheet.get(0).is_empty() && !sheet.get(0).has_alive());
+      assert!(sheet.get(1).is_full() && sheet.get(1).has_alive());
+
+      // Nothing happens when the destination is full
+      sheet.transfer(1, 1);
+      sheet.get(1).assert_counters();
    }
-}
 
+   #[test]
+   fn heterotroph_eats_dead_and_death_is_counted() {
+      let elements = std::iter::once(ElementsSheet::new(Size::new(1, 1), 0, 0.1)).collect::<ElementsSheets>();
+      let reactions = reactions();
 
-#[derive(Clone, Debug)]
-// Organisms at one point
-pub struct PtrAnimalsStack<'a> {
-   start: usize,  // address of first element in stack
-   curr: usize,   // The ordinal number of the next element of the iterator
-   len: usize,    // The number of elements in the stack
-   phantom: PhantomData<&'a Option<Organism>>
-}
+      let mut stack = AnimalsStack::new(4);
+      stack.put(organism(1, 100, NutritionMode::Heterotroph));
+      stack.put(organism(0, 40, NutritionMode::Autotroph));
+      stack.put(organism(0, 60, NutritionMode::Autotroph));
 
+      // One dead is eaten per turn: reaction vitality + half of food level - metabolism
+      stack.live(&elements, 0, &reactions, 7);
+      stack.assert_counters();
+      assert_eq!(stack.occupied, 2);
+      assert_eq!(stack.stack[0].as_ref().unwrap().vitality, 1 + 5 + 20 - 1);
 
-impl<'a> PtrAnimalsStack<'a> {
-   
-   // Returns a mutable iterator over the stack
-   pub fn iter_mut<'b>(&'b mut self) -> impl Iterator<Item = &'b mut Option<Organism>> + use<'a, 'b> {
-      (0..self.len).map(move |i| unsafe {
-         (self.start as *mut Option<Organism>)
-            .add(i)
-            .as_mut()
-            .unwrap() // replace with as_mut_unchecked() once it is stable
-      })
+      stack.live(&elements, 0, &reactions, 8);
+      stack.assert_counters();
+      assert_eq!(stack.occupied, 1);
+      assert_eq!(stack.stack[0].as_ref().unwrap().vitality, 25 + 5 + 30 - 1);
+
+      // Starvation
+      for now in 9..9 + 59 {
+         stack.live(&elements, 0, &reactions, now);
+         stack.assert_counters();
+      }
+      assert!(!stack.has_alive());
+      assert_eq!(stack.occupied, 1);
+      assert_eq!(stack.stack[0].as_ref().unwrap().birthday, 9 + 58 + 1, "age at death");
    }
 
-   // Returns the first non-living organism, leaving None in its place
-   pub fn get_dead(&'a mut self) -> Option<Organism> {
-      let res = self.iter_mut()
-      .find(|opt| opt.as_ref().is_some_and(|o| !o.alive()));
+   #[test]
+   fn reproduction_fills_first_free_slot() {
+      let elements = std::iter::once(ElementsSheet::new(Size::new(1, 1), 0, 0.1)).collect::<ElementsSheets>();
+      let reactions = reactions();
 
-      match res {
-         Some(opt) => opt.take(),
-         None => None,
-      }
+      let mut stack = AnimalsStack::new(2);
+      stack.put(organism(1000, 100, NutritionMode::Autotroph));
+      stack.live(&elements, 0, &reactions, 3);
+      stack.assert_counters();
+      assert!(stack.is_full());
+      assert_eq!(stack.stack[1].as_ref().unwrap().birthday, 3);
+
+      // No room for the next one
+      stack.live(&elements, 0, &reactions, 4);
+      stack.assert_counters();
+      assert_eq!(stack.occupied, 2);
    }
-}
 
-impl<'a> Iterator for PtrAnimalsStack<'a> {
-   type Item = &'a Option<Organism>;
+   #[test]
+   fn file_format_is_only_slots() {
+      let mut stack = AnimalsStack::new(4);
+      stack.put(organism(10, 100, NutritionMode::Autotroph));
+      stack.put(organism(0, 100, NutritionMode::Heterotroph));
+      stack.put(organism(10, 100, NutritionMode::Heterotroph));
+      stack.extract(0);
 
-   fn next(&mut self) -> Option<Self::Item> {
-      if self.curr < self.len {
-         let res = unsafe{ (self.start as *const Option<Organism>)
-            .add(self.curr)
-            .as_ref()
-            .unwrap()   // replace with as_ref_unchecked() once it is stable
-         };
-         self.curr += 1;
+      // The counters are not stored, the bytes are the same as for the plain vector of slots
+      let bytes = bincode::serialize(&stack).unwrap();
+      assert_eq!(bytes, bincode::serialize(&stack.stack).unwrap());
 
-         Some(res)
-      } else {
-         None
-      }
+      // And the genes are stored without auxiliary data: reaction, number of reactions, mode and level
+      let gene = Digestion::new(2, 5, NutritionMode::Heterotroph);
+      assert_eq!(bincode::serialize(&gene).unwrap(), bincode::serialize(&(2usize, 5usize, NutritionMode::Heterotroph)).unwrap());
+      assert_eq!(bincode::serialize(&Reproduction::new(9)).unwrap(), bincode::serialize(&9usize).unwrap());
+
+      // The counters are restored on load
+      let loaded: AnimalsStack = bincode::deserialize(&bytes).unwrap();
+      loaded.assert_counters();
+      assert_eq!((loaded.occupied, loaded.alive, loaded.top), (2, 1, 3));
    }
 }

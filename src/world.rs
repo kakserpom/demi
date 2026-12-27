@@ -8,15 +8,15 @@ http://www.gnu.org/licenses/gpl-3.0.html
 Copyright (c) 2013-2023 by Artem Khomenko _mag12@yahoo.com.
 =============================================================================== */
 
-use std::{fs::File, path::PathBuf, sync::{Arc, atomic::{AtomicU8, AtomicUsize, Ordering}, }, };
+use std::{fs::File, path::PathBuf, sync::{Arc, PoisonError, RwLockReadGuard, atomic::{AtomicU8, AtomicUsize, Ordering}, }, };
 use std::time::{Duration, Instant,};
 use std::io::{BufReader, BufWriter,};
 
-use crate::{dot::ElementsSheet, evolution::Evolution, environment::Environment};
-pub use crate::dot::{Dot, ElementsSheets, PtrElements};
+use crate::{dot::ElementsSheet, evolution::{Evolution, SharedAnimals}, environment::Environment};
+pub use crate::dot::{Dot, ElementsSheets};
 use crate::geom::Size;
 use crate::project::{Project, Element, };
-use crate::organism::{PtrAnimals, AnimalsSheet, Organism};
+use crate::organism::{AnimalsSheet, Organism};
 use crate::reactions::UIReactions;
 use crate::genes::NutritionMode;
 
@@ -27,8 +27,8 @@ pub struct World {
    env: Environment,
    mode: Arc<AtomicU8>,
    ticks_elapsed: Arc<AtomicUsize>, // model time - a number ticks elapsed from beginning
-   ptr_elements: PtrElements,       // Contents of inanimate nature calculations
-   ptr_animals: PtrAnimals,         // Contents of living nature calculations
+   elements: Arc<ElementsSheets>,   // Contents of inanimate nature calculations
+   animals: SharedAnimals,          // Contents of living nature calculations
    thread_handle: Option<Handle>,
 
    // Section for UI
@@ -126,9 +126,9 @@ impl World {
       // Evolution algorithm
       let evolution = Evolution::new(elements, animals, reactions);
 
-      // Store raw pointers to content
-      let ptr_elements = PtrElements::new(&evolution.elements);
-      let ptr_animals = PtrAnimals::new(&evolution.animals);
+      // Share the content with the calculation thread
+      let elements = Arc::clone(&evolution.elements);
+      let animals = Arc::clone(&evolution.animals);
 
       let thread_handle = Some(Self::spawn(
          env.clone(),
@@ -147,8 +147,8 @@ impl World {
          env,
          mode,
          ticks_elapsed,
-         ptr_elements,
-         ptr_animals,
+         elements,
+         animals,
          thread_handle,
 
          vis_elem_indexes,
@@ -205,9 +205,6 @@ impl World {
                }
             }
          }
-   
-         // Let's dangle the data so that it remains available to the main thread to avoid undefined behavior
-         std::mem::forget(evolution);
       })
    }
 
@@ -228,8 +225,9 @@ impl World {
       let version = 2u8;
       bincode::serialize_into(&mut encoder, &version).map_err(FileError::Bincode)?;
       bincode::serialize_into(&mut encoder, &tick).map_err(FileError::Bincode)?;
-      bincode::serialize_into(&mut encoder, &data.elements).map_err(FileError::Bincode)?;
-      bincode::serialize_into(&mut encoder, &data.animals).map_err(FileError::Bincode)?;
+      let animals = data.animals.read().unwrap_or_else(PoisonError::into_inner);
+      bincode::serialize_into(&mut encoder, &*data.elements).map_err(FileError::Bincode)?;
+      bincode::serialize_into(&mut encoder, &*animals).map_err(FileError::Bincode)?;
       encoder.finish().map_err(FileError::Io)?;
       Ok(())
    }
@@ -300,96 +298,14 @@ impl World {
    }
 
 
-   // Return dot at display position
-   // The world must be continuous, the first point goes to the right (or bottom) of the last point again
+   // Access to the content of the world for one frame. While the view is alive, the calculation
+   // thread waits before the next turn of organisms, so it should not be kept for long.
    #[must_use]
-   pub fn dot(&self, x: isize, y: isize) -> Dot {
-      let s = &self.size();
-
-      let x = x.rem_euclid(s.x as isize) as usize;
-      let y = y.rem_euclid(s.y as isize) as usize;
-
-      // Corresponding bit of the world
-      let serial_bit = self.size().serial(x, y);
-      let energy = unsafe { self.ptr_elements.get(0, serial_bit) };
-
-      // Find the dot color among animals
-      let mut stack = self.ptr_animals.get_stack(serial_bit);
-
-      // Let's take out the color definition code - determine animal with visible reaction and alive or not
-      let animal_color = stack
-      .find_map(|o| {
-         o.as_ref().and_then(|o| self.get_animal_color(o))
-      });
-
-      let mut color = if let Some(color) = animal_color {
-         color
-      } else {
-         // Among elements color determines the element with non-zero amount among visible (non-filtered)
-         let color = self.vis_elem_indexes.iter()
-         .enumerate()
-         .find_map(|(item_index, visible)| {
-            if *visible && unsafe { self.ptr_elements.get(item_index, serial_bit) } > 0 {
-               Some(self.ui_elements[item_index].color)
-            } else {
-               None
-            }
-         });
-         
-         if let Some(color) = color {
-            color
-         } else {
-            iced::Color::BLACK
-         }
-      };
-
-      // Adjust color to energy
-      color.a = energy as f32 / 100.0;
-
-      Dot{x, y, color,}
-   }
-
-
-   // Text to describe a point with a size constraint
-   #[must_use]
-   pub fn description(&self, dot: &Dot, max_lines: usize, delimiter: char) -> String {
-
-      // Underlying bit serial number for dot
-      let serial_bit = self.size().serial(dot.x, dot.y);
-
-      // Current time
-      let now = self.ticks_elapsed();
-
-      let mut remaining_lines = max_lines;
-
-      // Collect info among animals
-      let stack = self.ptr_animals.get_stack(serial_bit);
-
-      // Include animals if color is set
-      let filtered_animals = stack.into_iter().flatten()
-      .filter(|o| self.get_animal_color(o).is_some());
-
-      // Animal world
-      let animal_desc = filtered_animals
-      .take(max_lines)
-      .fold(String::default(), |acc, o| {
-         // After death, the date of birth contains the age at death
-         let age = if o.alive() { now.saturating_sub(o.birthday) } else { o.birthday };
-         
-         // Decrease max lines (side effect)
-         remaining_lines -= 1;
-
-         format!("{acc}[{age}۩ {o}]{delimiter}")
-      });
-
-      // Inanimal world
-      self.vis_elem_indexes.iter()
-      .enumerate()
-      .filter(|(_index, vis)| **vis)
-      .take(remaining_lines)
-      .fold(animal_desc, |acc, (vis_index, _)| {
-         format!("{}{}: {}{}", acc, self.ui_elements[vis_index].name, unsafe { self.ptr_elements.get(vis_index, serial_bit) }, delimiter)
-      })
+   pub fn view(&self) -> WorldView<'_> {
+      WorldView {
+         world: self,
+         animals: self.animals.read().unwrap_or_else(PoisonError::into_inner),
+      }
    }
 
 
@@ -476,6 +392,105 @@ impl World {
    // Indicate loading
    pub fn set_loading(&mut self) {
       self.mode.store(ThreadMode::Load as u8, Ordering::Release);
+   }
+}
+
+
+// The content of the world, locked for reading for one frame
+pub struct WorldView<'a> {
+   world: &'a World,
+   animals: RwLockReadGuard<'a, AnimalsSheet>,
+}
+
+impl WorldView<'_> {
+   // Return dot at display position
+   // The world must be continuous, the first point goes to the right (or bottom) of the last point again
+   #[must_use]
+   pub fn dot(&self, x: isize, y: isize) -> Dot {
+      let s = &self.world.size();
+
+      let x = x.rem_euclid(s.x as isize) as usize;
+      let y = y.rem_euclid(s.y as isize) as usize;
+
+      // Corresponding bit of the world
+      let serial_bit = self.world.size().serial(x, y);
+      let energy = self.world.elements.amount(0, serial_bit);
+
+      // Find the dot color among animals
+      let stack = self.animals.get(serial_bit);
+
+      // Let's take out the color definition code - determine animal with visible reaction and alive or not
+      let animal_color = stack.organisms()
+      .find_map(|o| self.world.get_animal_color(o));
+
+      let mut color = if let Some(color) = animal_color {
+         color
+      } else {
+         // Among elements color determines the element with non-zero amount among visible (non-filtered)
+         let color = self.world.vis_elem_indexes.iter()
+         .enumerate()
+         .find_map(|(item_index, visible)| {
+            if *visible && self.world.elements.amount(item_index, serial_bit) > 0 {
+               Some(self.world.ui_elements[item_index].color)
+            } else {
+               None
+            }
+         });
+         
+         if let Some(color) = color {
+            color
+         } else {
+            iced::Color::BLACK
+         }
+      };
+
+      // Adjust color to energy
+      color.a = energy as f32 / 100.0;
+
+      Dot{x, y, color,}
+   }
+
+
+   // Text to describe a point with a size constraint
+   #[must_use]
+   pub fn description(&self, dot: &Dot, max_lines: usize, delimiter: char) -> String {
+
+      // Underlying bit serial number for dot
+      let serial_bit = self.world.size().serial(dot.x, dot.y);
+
+      // Current time
+      let now = self.world.ticks_elapsed();
+
+      let mut remaining_lines = max_lines;
+
+      // Collect info among animals
+      let stack = self.animals.get(serial_bit);
+
+      // Include animals if color is set
+      let filtered_animals = stack.organisms()
+      .filter(|o| self.world.get_animal_color(o).is_some());
+
+      // Animal world
+      let animal_desc = filtered_animals
+      .take(max_lines)
+      .fold(String::default(), |acc, o| {
+         // After death, the date of birth contains the age at death
+         let age = if o.alive() { now.saturating_sub(o.birthday) } else { o.birthday };
+         
+         // Decrease max lines (side effect)
+         remaining_lines -= 1;
+
+         format!("{acc}[{age}۩ {o}]{delimiter}")
+      });
+
+      // Inanimal world
+      self.world.vis_elem_indexes.iter()
+      .enumerate()
+      .filter(|(_index, vis)| **vis)
+      .take(remaining_lines)
+      .fold(animal_desc, |acc, (vis_index, _)| {
+         format!("{}{}: {}{}", acc, self.world.ui_elements[vis_index].name, self.world.elements.amount(vis_index, serial_bit), delimiter)
+      })
    }
 }
 

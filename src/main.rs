@@ -8,6 +8,8 @@ http://www.gnu.org/licenses/gpl-3.0.html
 Copyright (c) 2013-2023 by Artem Khomenko _mag12@yahoo.com.
 =============================================================================== */
 
+#![forbid(unsafe_code)]
+
 mod project_controls;
 mod grid;
 mod dot;

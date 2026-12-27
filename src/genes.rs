@@ -9,7 +9,6 @@ Copyright (c) 2013-2022 by Artem Khomenko _mag12@yahoo.com.
 =============================================================================== */
 
 use rand::prelude::*;
-use rand::distr::Uniform;
 use serde::{Serialize, Deserialize};
 
 pub trait Gene {
@@ -25,38 +24,21 @@ pub enum NutritionMode {
 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(from = "RawDigestion")]
 pub struct Digestion {
    pub reaction: usize, // reaction index
    number_of_reactions: usize,
-   #[serde(skip)]
-   variability: Uniform<usize>, // number of reactions * 3
    pub mode: NutritionMode,
-}
-
-
-#[derive(Deserialize)]
-pub struct RawDigestion {
-   pub reaction: usize, // reaction index
-   number_of_reactions: usize,
-   pub mode: NutritionMode,
-}
-
-
-impl From<RawDigestion> for Digestion {
-   fn from(raw: RawDigestion) -> Self {
-      Self::new(raw.reaction, raw.number_of_reactions, raw.mode)
-   }
 }
 
 
 impl Digestion {
    #[must_use]
    pub fn new(reaction: usize, number_of_reactions: usize, mode: NutritionMode) -> Self {
+      assert!(number_of_reactions > 0, "Digestion::new() without reactions");
+
       Self {
          reaction,
          number_of_reactions,
-         variability: Uniform::new(0, number_of_reactions * 3).unwrap(),
          mode,
       }
    }
@@ -68,8 +50,8 @@ impl Gene for Digestion {
       // Prepare a clone
       let mut res = self.clone();
 
-      // Determine whether there will be a mutation
-      let dice = self.variability.sample(rng);
+      // Determine whether there will be a mutation, variability is number of reactions * 3
+      let dice = rng.random_range(0..self.number_of_reactions * 3);
 
       // Change the reaction or the mode with equal probability
       if dice == self.reaction {
@@ -89,8 +71,6 @@ impl Gene for Digestion {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Reproduction {
    pub level: usize, // the level of strength (vitality) required to divide
-   #[serde(skip, default="Reproduction::default_variability")]
-   variability: Uniform<usize>, // 0..=2
 }
 
 
@@ -99,19 +79,15 @@ impl Reproduction {
    pub fn new(level: usize) -> Self {
       Self {
          level,
-         variability: Uniform::try_from(0..=2).unwrap(),
       }
-   }
-
-   fn default_variability() -> Uniform<usize> {
-      Uniform::try_from(0..=2).unwrap()
    }
 }
 
 
 impl Gene for Reproduction {
    fn mutate(&self, rng: &mut ThreadRng) -> Self {
-      let level = match self.variability.sample(rng) {
+      // Variability is 0..=2
+      let level = match rng.random_range(0..=2) {
          0 => self.level.saturating_sub(1),
          1 => self.level.saturating_add(1),
          _ => self.level,
@@ -119,7 +95,6 @@ impl Gene for Reproduction {
 
       Self {
          level,
-         variability: self.variability,
       }
    }
 }

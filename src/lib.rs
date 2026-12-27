@@ -8,6 +8,8 @@ http://www.gnu.org/licenses/gpl-3.0.html
 Copyright (c) 2013-2026 by Artem Khomenko <_mag12@yahoo.com>.
 =============================================================================== */
 
+#![forbid(unsafe_code)]
+
 pub mod dot;
 pub mod geom;
 pub mod environment;

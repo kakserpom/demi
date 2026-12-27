@@ -9,22 +9,30 @@ Copyright (c) 2013-2023 by Artem Khomenko _mag12@yahoo.com.
 =============================================================================== */
 
 use std::ops::RangeInclusive;
+use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::atomic::Ordering;
+use rand::SeedableRng;
 use rand::distr::{Distribution, Uniform};
+use rand::rngs::SmallRng;
 use rayon::prelude::*;
 
-use crate::dot::{ElementsSheets, PtrElements, ElementsSheet};
+use crate::dot::{ElementsSheets, ElementsSheet};
 use crate::geom::{Coord, Size};
 use crate::environment::Environment;
-use crate::organism::{AnimalsSheet, PtrAnimals};
+use crate::organism::AnimalsSheet;
 use crate::reactions::Reactions;
+
+// Organisms are shared with the UI thread: the calculation locks them for writing for a turn,
+// the UI locks them for reading for a frame.
+pub type SharedAnimals = Arc<RwLock<AnimalsSheet>>;
 
 pub struct Evolution {
 
-   // Solar energy and elements
-   pub elements: ElementsSheets,
+   // Solar energy and elements, shared with the UI thread without locks
+   pub elements: Arc<ElementsSheets>,
 
    // Organisms at points of the world
-   pub animals: AnimalsSheet,
+   pub animals: SharedAnimals,
 
    // Kind of organisms
    reactions: Reactions,
@@ -35,8 +43,8 @@ impl Evolution {
    #[must_use]
    pub fn new(elements: ElementsSheets, animals: AnimalsSheet, reactions: Reactions) -> Self {
       Self {
-         elements,
-         animals,
+         elements: Arc::new(elements),
+         animals: Arc::new(RwLock::new(animals)),
          reactions,
       }
    }
@@ -44,9 +52,8 @@ impl Evolution {
 
    pub fn make_tick(&mut self, env: &Environment, tick: usize) {
       // Process inanimal
-      self.elements.get_mut()
-      .as_parallel_slice_mut()
-      .into_par_iter()
+      self.elements.get()
+      .par_iter()
       .for_each(|sheet| {
          // Irradiate with solar energy or shuffle elements
          if sheet.volatility < 0.0 {
@@ -56,172 +63,175 @@ impl Evolution {
          }
       });
 
-      // Process animal
+      // Process animal, the UI waits or shows the previous frame
+      let mut animals = self.animals.write().unwrap_or_else(PoisonError::into_inner);
+
       // At least LUCA should always to be first at 0,0
-      self.animals.implantation(&env.luca, tick);
+      animals.implantation(&env.luca, tick);
 
       // NEW CODE
       // Here, at the first stage, we must calculate the change in the state of the finite state machines.
-      let _ptr_elements = PtrElements::new(&self.elements);
-      let _ptr_animals = PtrAnimals::new(&self.animals);
+      // For every point on the ground parallel, each alive organism at the point.
 
-      // For every point on the ground parallel
-      self.animals.sheet
-      .par_iter_mut()
-      .enumerate()
-      .for_each(|(_serial, _animals)| {
-         // Each alive organism at the point
-         // animals.digestion(&ptr_elements, &ptr_animals, serial, &self.reactions)
+      // Получаем доступ к программе организма:
 
-         // Получаем доступ к программе организма:
-         
-
-         // 1. Текущая строка
-         // 2. Набор строк программы, представляющих собой маску (требуемых включенных и выключенных сенсоров), действие в случае успеха и номер следующей строки при успехе или при неудаче.
-         // 3. Также должны быть определены значения сенсоров:
-         //    - либо сразу собирать всю информацию об окружении
-         //    - либо по мере необходимости запрашивать информацию у окружающего мира
-         //    - комбинированный вариант - запрашиваем и кешируем. После реализации станет ясно, есть ли выигрыш от кеша
-         // 4. Сохраняем в организме результат выполнения действия, который может быть:
-         //    - неудача, меняем номер текущей строки на номер для неудачи
-         //    - успех, требуемое действие и номер строки для успеха и для неудачи
-         // 5. Далее без распараллеливания, если успех, то пытаемся выполнить действие и потом меняем номер текущей строки на номер для успеха или неудачи
-
-      });
+      // 1. Текущая строка
+      // 2. Набор строк программы, представляющих собой маску (требуемых включенных и выключенных сенсоров), действие в случае успеха и номер следующей строки при успехе или при неудаче.
+      // 3. Также должны быть определены значения сенсоров:
+      //    - либо сразу собирать всю информацию об окружении
+      //    - либо по мере необходимости запрашивать информацию у окружающего мира
+      //    - комбинированный вариант - запрашиваем и кешируем. После реализации станет ясно, есть ли выигрыш от кеша
+      // 4. Сохраняем в организме результат выполнения действия, который может быть:
+      //    - неудача, меняем номер текущей строки на номер для неудачи
+      //    - успех, требуемое действие и номер строки для успеха и для неудачи
+      // 5. Далее без распараллеливания, если успех, то пытаемся выполнить действие и потом меняем номер текущей строки на номер для успеха или неудачи
 
       // Что такое сенсор - это ген?
 
       // Behavior - old code
-      self.transfer(env);
-      self.escape();
-      self.digestion();
-      self.attack();
-      self.catch();
-      self.cheese();
-      self.walk();
-      self.reproduction(tick);
-      self.end_of_turn(tick);
+      Self::transfer(&mut animals, env);
+      Self::escape(&mut animals);
+      Self::attack(&mut animals);
+      Self::catch(&mut animals);
+      Self::cheese(&mut animals);
+      Self::walk(&mut animals);
+
+      // Digestion, reproduction and end of turn. While the stages above are empty and these three
+      // touch only their own point, they are done in one pass over the memory instead of three.
+      Self::live(&mut animals, &self.elements, &self.reactions, tick);
    }
 
-   fn diffusion(env: &Environment, sheet: &mut ElementsSheet) {
-      let mut rng = rand::rng();
+   fn diffusion(env: &Environment, sheet: &ElementsSheet) {
+      let mut rng = Self::fast_rng();
       let rnd_bit = Uniform::try_from(0..env.bits_count).unwrap();
       let rnd_dir = Uniform::try_from(0..8).unwrap();
+
+      // Without bounds checking in the loop, all indexes are less than the number of bits
+      let matrix = &sheet.matrix[..env.bits_count];
+      let volatility = sheet.volatility;
 
       (0..env.num_points_to_diffuse).for_each(|_| {
          // Get a random point
          let origin_index = rnd_bit.sample(&mut rng);
-         let origin_amount = sheet.matrix[origin_index];
+         let origin_amount = matrix[origin_index].load(Ordering::Relaxed);
 
          // Amount to tranfer based on its volatility
-         let share_amount = (origin_amount as f32 * sheet.volatility) as usize;
+         let share_amount = (origin_amount as f32 * volatility) as usize;
 
          // If there is something to transfer
          if share_amount > 0 {
             // Point to transfer amount (toroidal wraparound)
             let dir = rnd_dir.sample(&mut rng);
-            let dest = env.distance(dir.into());
-            let dest_index = (origin_index as isize + dest).rem_euclid(env.bits_count as isize) as usize;
+            let dest_index = Self::neighbour(env, origin_index, dir);
 
             // Add to destination and save, how much it turned out
-            let old_val = sheet.matrix[dest_index];
+            let old_val = matrix[dest_index].load(Ordering::Relaxed);
             let new_val = old_val.saturating_add(share_amount);
-            sheet.matrix[dest_index] = new_val;
+            matrix[dest_index].store(new_val, Ordering::Relaxed);
             let actual_share = new_val - old_val;
 
             // Deduct actual amount from origin
-            sheet.matrix[origin_index] = origin_amount - actual_share;
+            matrix[origin_index].store(origin_amount - actual_share, Ordering::Relaxed);
          }
       });
    }
 
 
-   fn transfer(&mut self, env: &Environment) {
-      let mut rng = rand::rng();
+   // Fast generator for the model, seeded from the thread generator
+   fn fast_rng() -> SmallRng {
+      SmallRng::from_rng(&mut rand::rng())
+   }
+
+
+   // Serial number of the neighbouring bit in the direction (toroidal wraparound)
+   fn neighbour(env: &Environment, origin: usize, dir: usize) -> usize {
+      let count = env.bits_count as isize;
+      let dest = origin as isize + env.distance(dir.into());
+
+      // The distance is less than the number of bits, except for degenerate worlds
+      if dest < 0 {
+         (dest + count).rem_euclid(count) as usize
+      } else if dest >= count {
+         (dest - count).rem_euclid(count) as usize
+      } else {
+         dest as usize
+      }
+   }
+
+
+   fn transfer(animals: &mut AnimalsSheet, env: &Environment) {
+      // Pairs of points are prepared in small batches to load their stacks into the cache
+      // all at once, instead of waiting for the memory at each random point in turn.
+      const BATCH: usize = 16;
+
+      let mut rng = Self::fast_rng();
       let rnd_bit = Uniform::try_from(0..env.bits_count).unwrap();
       let rnd_dir = Uniform::try_from(0..8).unwrap();
 
-      (0..env.num_points_to_diffuse).for_each(|_| {
-         // Get a random source point
-         let origin_bit = rnd_bit.sample(&mut rng);
+      let mut pairs = [(0, 0); BATCH];
+      let mut remaining = env.num_points_to_diffuse;
 
-         // Get destination point as source plus direction
-         let dir = rnd_dir.sample(&mut rng);
-         let dest_bit = env.distance(dir.into());
-         let mut dest_bit = origin_bit as isize + dest_bit;
+      while remaining > 0 {
+         let pairs = &mut pairs[..remaining.min(BATCH)];
+         remaining -= pairs.len();
 
-         // Check bounds
-         if dest_bit < 0 {
-            dest_bit += env.bits_count as isize; // negative value
-         } else if dest_bit >= env.bits_count as isize {
-            dest_bit -= env.bits_count as isize; // positive value;
+         for pair in pairs.iter_mut() {
+            // Get a random source point
+            let origin_bit = rnd_bit.sample(&mut rng);
+
+            // Get destination point as source plus direction
+            let dir = rnd_dir.sample(&mut rng);
+            let dest_bit = Self::neighbour(env, origin_bit, dir);
+
+            animals.touch(origin_bit, dest_bit);
+            *pair = (origin_bit, dest_bit);
          }
 
-         self.animals.transfer(origin_bit, dest_bit as usize);
-      });
+         for &(origin_bit, dest_bit) in pairs.iter() {
+            animals.transfer(origin_bit, dest_bit);
+         }
+      }
    }
 
 
-   fn escape(&mut self) {
+   fn escape(_animals: &mut AnimalsSheet) {
       // At this stage there are no predators
    }
 
 
-   fn digestion(&mut self) {
-      let ptr_elements = PtrElements::new(&self.elements);
-      let ptr_animals = PtrAnimals::new(&self.animals);
-
-      // Each point on the ground
-      self.animals.sheet
+   fn live(animals: &mut AnimalsSheet, elements: &ElementsSheets, reactions: &Reactions, now: usize) {
+      // Each point on the ground. Only this thread changes the elements at its point.
+      animals.sheet
       .par_iter_mut()
       .enumerate()
-      .for_each(|(serial, animals)| {
+      .for_each(|(serial, stack)| {
          // Each alive organism at the point
-         animals.digestion(&ptr_elements, &ptr_animals, serial, &self.reactions);
+         stack.live(elements, serial, reactions, now);
       });
    }
 
 
-   fn attack(&mut self) {
+   fn attack(_animals: &mut AnimalsSheet) {
       // At this stage there are no predators
    }
 
 
-   fn catch(&mut self) {
+   fn catch(_animals: &mut AnimalsSheet) {
       // At this stage there are no predators
    }
 
 
-   fn cheese(&mut self) {
+   fn cheese(_animals: &mut AnimalsSheet) {
       // At this stage there are no muscle
    }
 
 
-   fn walk(&mut self) {
+   fn walk(_animals: &mut AnimalsSheet) {
       // At this stage there are no walk
    }
 
 
-   fn reproduction(&mut self, now: usize) {
-      // Each point on the ground
-      self.animals.sheet
-      .par_iter_mut()
-      .for_each(|animals| animals.reproduction(now));
-   }
-
-
-   fn end_of_turn(&mut self, now: usize) {
-      // Each point on the ground
-      self.animals.sheet
-      .par_iter_mut()
-      .for_each(|stack| {
-         // Each alive organism at the point
-         stack.end_of_turn(now);
-      });
-   }
-
-
-   fn shine(env: &Environment, sheet: &mut ElementsSheet, tick: usize) {
+   fn shine(env: &Environment, sheet: &ElementsSheet, tick: usize) {
 
       // Inspired by itertools::iproduct!
       type I = RangeInclusive<isize>;
@@ -310,3 +320,41 @@ impl Evolution {
    }
 }
 
+
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+   use crate::reactions::Reaction;
+
+   // A long run of a small crowded world: the counters of the stacks must match their content
+   #[test]
+   fn counters_survive_evolution() {
+      let size = Size::new(12, 6);
+      let reactions = (0..2)
+      .map(|_| Reaction { vitality: 12, left: vec![], right: vec![] })
+      .collect::<Reactions>();
+      let env = Environment::new(size, 0.5, 0, reactions.len(), iced::Color::WHITE);
+
+      let elements = [-1.0, 0.1].into_iter()
+      .map(|volatility| ElementsSheet::new(size, 1000, volatility))
+      .collect::<ElementsSheets>();
+      let total = |elements: &ElementsSheets| (0..size.max_serial()).map(|serial| elements.amount(1, serial)).sum::<usize>();
+      let initial = total(&elements);
+
+      let animals = AnimalsSheet::new(size.max_serial(), 4);
+      let mut evolution = Evolution::new(elements, animals, reactions);
+
+      for tick in 0..3000 {
+         evolution.make_tick(&env, tick);
+         for stack in &evolution.animals.read().unwrap().sheet {
+            stack.assert_counters();
+         }
+      }
+
+      // The world is populated and diffusion does not lose elements
+      let crowded = evolution.animals.read().unwrap().sheet.iter().filter(|stack| stack.is_full()).count();
+      assert!(crowded > size.max_serial() / 2, "crowded points: {crowded}");
+      assert_eq!(total(&evolution.elements), initial);
+   }
+}

@@ -23,6 +23,7 @@ use iced::advanced::graphics::color;
 use iced::advanced::graphics::mesh::{self, SolidVertex2D,};
 
 use std::{rc::Rc, cell::RefCell};
+use rayon::prelude::*;
 use euclid::{Size2D, Point2D, Scale};
 
 use crate::world::World;
@@ -494,6 +495,7 @@ impl canvas::Program<Message> for Grid {
 
             // Draw the text if it fits
             let world = self.world.borrow();
+            let world = world.view();
             // "iproduct" runs iterators repeatedly, we need to measure the performance compared to copying.
             for (x, y) in itertools::iproduct!(rx, ry) {
                // Get dot for point (allow display dot outside its real x and y)
@@ -619,8 +621,10 @@ impl canvas::Program<Message> for Grid {
 
             // Output info at bottom left edge
             let p = p.cast::<isize>();
-            let dot = self.world.borrow().dot(p.x, p.y);
-            let description = self.world.borrow().description(&dot, 30, ' ');
+            let world = self.world.borrow();
+            let world = world.view();
+            let dot = world.dot(p.x, p.y);
+            let description = world.description(&dot, 30, ' ');
             frame.fill_text(Text{
                position: Point::new(210.0, frame_height - 3.0),
                content: format!("{}:{} {}", dot.x, dot.y, description),
@@ -711,26 +715,35 @@ impl Bitmap {
    
          // If frame is not large enough we need to exclude some cells
          let no_filter = s.width < size.width;
-         // Iterators skipping invisible points (skip, if the previous argument addresses the same point).
-         let ix = rx.filter(|x| no_filter || c(*x - 1) != c(*x));
+         // Skipping invisible points (skip, if the previous argument addresses the same point).
+         let ix: Vec<isize> = rx.filter(|x| no_filter || c(*x - 1) != c(*x)).collect();
          let no_filter = s.height < size.height;
-         let iy = ry.filter(|y| no_filter || c(*y - 1) != c(*y));
-   
-         // Draw each point
+         let iy: Vec<isize> = ry.filter(|y| no_filter || c(*y - 1) != c(*y)).collect();
+
+         // Draw each point. The rows are filled in parallel to hold the content of the world
+         // as short as possible, because the calculation thread waits for it.
          let world = grid.world.borrow();
-         let mut i = 0; // point index in storage
-         for (y, x) in itertools::iproduct!(iy, ix) {
-            // Get dot for point (allow display dot outside its real x and y)
-            let dot = world.dot(x, y);
-            let mut color = dot.color;
-            if grid.illumination {
-               color.a = 1.0;
-            }
-   
-            let color = color.into_rgba8();
-            bitmap.storage[i..i + 4].copy_from_slice(&color);
-            i += 4;
-         };
+         let world = world.view();
+         let illumination = grid.illumination;
+         let row_len = ix.len() * 4; // RGBA
+
+         if row_len > 0 {
+            bitmap.storage
+            .par_chunks_mut(row_len)
+            .zip(iy.par_iter())
+            .for_each(|(row, &y)| {
+               for (pixel, &x) in row.as_chunks_mut::<4>().0.iter_mut().zip(&ix) {
+                  // Get dot for point (allow display dot outside its real x and y)
+                  let dot = world.dot(x, y);
+                  let mut color = dot.color;
+                  if illumination {
+                     color.a = 1.0;
+                  }
+
+                  *pixel = color.into_rgba8();
+               }
+            });
+         }
       }
 
       // Return the image
@@ -787,6 +800,7 @@ impl MeshData {
       let scale1 = Grid::CELL_SIZE.get();
       let scale2 = grid.scale.get();
       let world = grid.world.borrow();
+      let world = world.view();
       for (y, x) in itertools::iproduct!(ry, rx) {
          // Get dot for point (allow display dot outside its real x and y)
          let dot = world.dot(x, y);
